@@ -7,6 +7,9 @@
 namespace robot
 {
 
+// Per cell, so that leaving the clearance quickly beats travelling along inside it.
+namespace { constexpr double kLeavingPenalty = 10.0; }
+
 PlannerCore::PlannerCore(const rclcpp::Logger& logger) 
 : logger_(logger) {}
 
@@ -98,10 +101,13 @@ bool PlannerCore::plan(double start_x, double start_y, double goal_x, double goa
       return cell.x < 0 || cell.y < 0 || cell.x >= width || cell.y >= height ||
         blocked[static_cast<std::size_t>(cell.y * width + cell.x)] != 0U;
     };
+  const auto isOccupied = [&map, width](const Cell& cell) {
+      return map.data[static_cast<std::size_t>(cell.y * width + cell.x)] >= 100;
+    };
   Cell start;
   Cell goal;
   if (!toCell(map, start_x, start_y, start) || !toCell(map, goal_x, goal_y, goal)) return false;
-  if (isBlocked(start) || isBlocked(goal)) return false;
+  if (isBlocked(goal)) return false;
 
   std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> open;
   std::unordered_map<Cell, double, CellHash> g_score;
@@ -118,11 +124,17 @@ bool PlannerCore::plan(double start_x, double start_y, double goal_x, double goa
     if (current == goal) { found = true; break; }
     for (const auto& offset : offsets) {
       Cell next{current.x + offset[0], current.y + offset[1]};
-      if (isBlocked(next)) continue;
-      if (offset[0] != 0 && offset[1] != 0 &&
+      // A robot that has drifted inside the clearance may leave it, by a short way out, but a
+      // path never enters it. Refusing to plan here would strand the robot.
+      const bool leaving = isBlocked(current);
+      if (isBlocked(next) && !leaving) continue;
+      if (!leaving && offset[0] != 0 && offset[1] != 0 &&
           (isBlocked(Cell{next.x, current.y}) || isBlocked(Cell{current.x, next.y}))) continue;
+      // Nothing fits between two obstacles that touch at a corner, not even on the way out.
+      if (leaving && offset[0] != 0 && offset[1] != 0 &&
+          isOccupied(Cell{next.x, current.y}) && isOccupied(Cell{current.x, next.y})) continue;
       const double step = (offset[0] != 0 && offset[1] != 0) ? std::sqrt(2.0) : 1.0;
-      const double penalty = cellCost(map, next);
+      const double penalty = cellCost(map, next) + (isBlocked(next) ? kLeavingPenalty : 0.0);
       if (!std::isfinite(penalty)) continue;
       const double tentative = current_g + step * (1.0 + penalty);
       const auto found_g = g_score.find(next);

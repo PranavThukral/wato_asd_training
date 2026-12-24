@@ -16,7 +16,7 @@ class ControlCore {
     ControlCore(const rclcpp::Logger& logger);
 
     void configure(double lookahead_distance, double goal_tolerance,
-      double max_linear_speed, double max_angular_speed);
+      double max_linear_speed, double max_angular_speed, double lidar_offset = 0.0);
     void setPath(const nav_msgs::msg::Path& path);
     bool hasPath() const { return !path_.poses.empty(); }
     bool validPath() const;
@@ -34,6 +34,7 @@ class ControlCore {
     double goal_tolerance_{0.20};
     double max_linear_speed_{0.20};
     double max_angular_speed_{0.60};
+    double lidar_offset_{0.0};
 };
 
 } 

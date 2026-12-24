@@ -4,10 +4,9 @@ The assignment submission asks for a GitHub code link and video proof. The suppl
 
 ## Start the demo
 
-From Git Bash on Windows:
+From Git Bash on Windows, in the repository folder:
 
 ```bash
-cd /c/Users/prana/Documents/Codex/2026-09-23/i-hav/work/wato_asd_training
 ACTIVE_MODULES='robot gazebo vis_tools' BASE_PORT=18000 ./watod up
 ```
 
@@ -33,4 +32,4 @@ Start recording before the click. Show the live camera feed, the robot and map, 
 - the robot moving without contacting the static obstacles; and
 - the robot stopping at the goal.
 
-If the simulator has been restarted and the initial pose is inside the planner's conservative hard-clearance check, reset the robot to free space with the simulator's pose-reset service before recording. Do not silently move the clicked goal; the planner should publish an empty path and zero velocity for a genuinely blocked or invalid goal.
+Do not silently move the clicked goal; the planner should publish an empty path and zero velocity for a genuinely blocked or invalid goal.

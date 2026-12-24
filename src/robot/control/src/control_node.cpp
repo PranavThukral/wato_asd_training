@@ -9,6 +9,8 @@
 
 #include "control_node.hpp"
 
+using Pose2d = ControlNode::Pose2d;
+
 namespace
 {
 
@@ -28,16 +30,13 @@ double poseYaw(const geometry_msgs::msg::Pose& pose)
     1.0 - 2.0 * (q.y * q.y + q.z * q.z));
 }
 
-struct Pose2d
-{
-  double x;
-  double y;
-  double yaw;
-};
-
-Pose2d integrate(const Pose2d& start, double linear, double angular, double duration)
+// The robot turns about its wheel axle, which is lidar_offset behind the pose being predicted.
+Pose2d integrate(const Pose2d& start, double linear, double angular, double duration,
+  double lidar_offset)
 {
   Pose2d result = start;
+  result.x -= lidar_offset * std::cos(start.yaw);
+  result.y -= lidar_offset * std::sin(start.yaw);
   if (std::abs(angular) < 1e-6) {
     result.x += linear * duration * std::cos(start.yaw);
     result.y += linear * duration * std::sin(start.yaw);
@@ -47,8 +46,13 @@ Pose2d integrate(const Pose2d& start, double linear, double angular, double dura
     result.y -= radius * (std::cos(start.yaw + angular * duration) - std::cos(start.yaw));
   }
   result.yaw = normalizeAngle(start.yaw + angular * duration);
+  result.x += lidar_offset * std::cos(result.yaw);
+  result.y += lidar_offset * std::sin(result.yaw);
   return result;
 }
+
+// Recovery gives up after this many commands in a row (one second) and lets the robot think again.
+constexpr int kRecoveryCycles = 20;
 
 }  // namespace
 
@@ -70,15 +74,21 @@ ControlNode::ControlNode(): Node("control"), control_(robot::ControlCore(this->g
   collision_step_ = declare_parameter<double>("collision_step", 0.025);
   linear_acceleration_limit_ = declare_parameter<double>("linear_acceleration_limit", 0.40);
   angular_acceleration_limit_ = declare_parameter<double>("angular_acceleration_limit", 1.50);
+  lidar_offset_ = declare_parameter<double>("lidar_offset", 1.30);
+  body_front_ = declare_parameter<double>("body_front", 0.20);
+  body_rear_ = declare_parameter<double>("body_rear", 1.80);
+  body_half_width_ = declare_parameter<double>("body_half_width", 0.70);
   if (!(lookahead > 0.0) || !(goal_tolerance > 0.0) || !(max_linear > 0.0) ||
       !(max_angular > 0.0) || !(emergency_distance > 0.0) || !(input_timeout_ > 0.0) ||
       !(path_timeout_ > 0.0) || !(map_timeout_ > 0.0) || !(footprint_radius_ > 0.0) ||
       !(collision_horizon_ > 0.0) || !(collision_margin_ >= 0.0) || !(control_delay_ >= 0.0) ||
       !(braking_deceleration_ > 0.0) || !(collision_step_ > 0.0) ||
-      !(linear_acceleration_limit_ > 0.0) || !(angular_acceleration_limit_ > 0.0)) {
+      !(linear_acceleration_limit_ > 0.0) || !(angular_acceleration_limit_ > 0.0) ||
+      !(lidar_offset_ >= 0.0) || !(body_front_ >= 0.0) || !(body_rear_ > 0.0) ||
+      !(body_half_width_ > 0.0)) {
     throw std::invalid_argument("Invalid controller parameters");
   }
-  control_.configure(lookahead, goal_tolerance, max_linear, max_angular);
+  control_.configure(lookahead, goal_tolerance, max_linear, max_angular, lidar_offset_);
   emergency_distance_ = emergency_distance;
   cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
   path_sub_ = create_subscription<nav_msgs::msg::Path>(
@@ -97,6 +107,13 @@ ControlNode::ControlNode(): Node("control"), control_(robot::ControlCore(this->g
 void ControlNode::pathCallback(nav_msgs::msg::Path::SharedPtr msg)
 {
   if (msg) {
+    // A path to somewhere else is a new task, so nothing learnt on the way to the last goal holds.
+    if (!msg->poses.empty()) {
+      const auto& end = msg->poses.back().pose.position;
+      if (std::hypot(end.x - path_end_x_, end.y - path_end_y_) > 1e-3) resetProgress();
+      path_end_x_ = end.x;
+      path_end_y_ = end.y;
+    }
     control_.setPath(*msg);
     path_frame_id_ = msg->header.frame_id;
     last_path_stamp_ = rclcpp::Time(msg->header.stamp);
@@ -154,6 +171,14 @@ void ControlNode::publishStop()
   previous_command_ = geometry_msgs::msg::Twist();
   previous_command_time_ = std::chrono::steady_clock::now();
   cmd_pub_->publish(previous_command_);
+}
+
+void ControlNode::resetProgress()
+{
+  blocked_cycles_ = 0;
+  recovery_cycles_ = 0;
+  turn_direction_ = 0;
+  turn_reversed_ = false;
 }
 
 bool ControlNode::inputsFresh(const rclcpp::Time& now) const
@@ -245,7 +270,7 @@ bool ControlNode::footprintClear(double x, double y, bool allow_unknown) const
 }
 
 bool ControlNode::scanArcClear(const geometry_msgs::msg::Pose& pose,
-  const geometry_msgs::msg::Twist& command, bool allow_current_occupied) const
+  const geometry_msgs::msg::Twist& command) const
 {
   if (!scan_) return false;
   if (command.linear.x > 1e-6) {
@@ -269,25 +294,32 @@ bool ControlNode::scanArcClear(const geometry_msgs::msg::Pose& pose,
   const Pose2d start{pose.position.x, pose.position.y, start_yaw};
   const double horizon = std::max(collision_horizon_, control_delay_ + 0.1);
   const int samples = std::max(1, static_cast<int>(std::ceil(horizon / collision_step_)));
-  for (std::size_t i = 0; i < scan_->ranges.size(); ++i) {
-    const double range = scan_->ranges[i];
-    if (!std::isfinite(range) || range < scan_->range_min || range >= scan_->range_max) continue;
-    const double angle = scan_->angle_min + static_cast<double>(i) * scan_->angle_increment;
-    const double obstacle_x = start.x + range * std::cos(start.yaw + angle);
-    const double obstacle_y = start.y + range * std::sin(start.yaw + angle);
-    for (int sample = 0; sample <= samples; ++sample) {
-      if (allow_current_occupied && sample == 0) continue;
-      const double t = horizon * static_cast<double>(sample) / samples;
-      const auto predicted = integrate(start, command.linear.x, command.angular.z, t);
-      if (std::hypot(obstacle_x - predicted.x, obstacle_y - predicted.y) <=
-          footprint_radius_ + collision_margin_) return false;
-    }
+  for (int sample = 0; sample <= samples; ++sample) {
+    const double t = horizon * static_cast<double>(sample) / samples;
+    const auto predicted = integrate(start, command.linear.x, command.angular.z, t, lidar_offset_);
+    if (obstacleDistance(predicted.x, predicted.y) <= footprint_radius_ + collision_margin_) return false;
+    if (!bodyClear(start, predicted)) return false;
   }
   return true;
 }
 
-bool ControlNode::trajectoryClear(const geometry_msgs::msg::Twist& command,
-  bool allow_current_occupied) const
+// From a point to the nearest thing the lidar can see right now.
+double ControlNode::obstacleDistance(double x, double y) const
+{
+  const auto& pose = odom_->pose.pose;
+  const double heading = poseYaw(pose);
+  double nearest = std::numeric_limits<double>::infinity();
+  for (std::size_t i = 0; i < scan_->ranges.size(); ++i) {
+    const double range = scan_->ranges[i];
+    if (!std::isfinite(range) || range < scan_->range_min || range >= scan_->range_max) continue;
+    const double angle = heading + scan_->angle_min + static_cast<double>(i) * scan_->angle_increment;
+    nearest = std::min(nearest, std::hypot(pose.position.x + range * std::cos(angle) - x,
+      pose.position.y + range * std::sin(angle) - y));
+  }
+  return nearest;
+}
+
+bool ControlNode::trajectoryClear(const geometry_msgs::msg::Twist& command) const
 {
   if (!odom_ || !map_ || !scan_) return false;
   const double start_yaw = std::atan2(2.0 * (odom_->pose.pose.orientation.w * odom_->pose.pose.orientation.z +
@@ -297,65 +329,99 @@ bool ControlNode::trajectoryClear(const geometry_msgs::msg::Twist& command,
   const Pose2d start{odom_->pose.pose.position.x, odom_->pose.pose.position.y, start_yaw};
   const double horizon = std::max(collision_horizon_, control_delay_ + 0.1);
   const int samples = std::max(1, static_cast<int>(std::ceil(horizon / collision_step_)));
-  if (!allow_current_occupied) {
-    for (int sample = 0; sample <= samples; ++sample) {
-      const double t = horizon * static_cast<double>(sample) / samples;
-      const auto predicted = integrate(start, command.linear.x, command.angular.z, t);
-      if (!footprintClear(predicted.x, predicted.y, sample == 0)) return false;
-    }
+  for (int sample = 0; sample <= samples; ++sample) {
+    const double t = horizon * static_cast<double>(sample) / samples;
+    const auto predicted = integrate(start, command.linear.x, command.angular.z, t, lidar_offset_);
+    if (!footprintClear(predicted.x, predicted.y, sample == 0)) return false;
   }
-  return scanArcClear(odom_->pose.pose, command, allow_current_occupied);
+  return scanArcClear(odom_->pose.pose, command);
 }
 
-geometry_msgs::msg::Twist ControlNode::recoveryCommand() const
+// Whether driving from `start` to `end` keeps everything the lidar sees off the body itself. The
+// clearance circles are centred on the lidar at the front, so they say nothing about the rear.
+// What is already closer than the margin may stay that close, but not come closer.
+bool ControlNode::bodyClear(const Pose2d& start, const Pose2d& end) const
 {
-  geometry_msgs::msg::Twist command;
-  command.linear.x = -0.25;
-  double left_clearance = std::numeric_limits<double>::infinity();
-  double right_clearance = std::numeric_limits<double>::infinity();
+  const double cos_turn = std::cos(end.yaw - start.yaw);
+  const double sin_turn = std::sin(end.yaw - start.yaw);
+  const double ahead = (end.x - start.x) * std::cos(start.yaw) + (end.y - start.y) * std::sin(start.yaw);
+  const double across = -(end.x - start.x) * std::sin(start.yaw) + (end.y - start.y) * std::cos(start.yaw);
+  const auto gap = [this](double x, double y) {
+      return std::hypot(std::max({x - body_front_, -body_rear_ - x, 0.0}),
+        std::max(std::abs(y) - body_half_width_, 0.0));
+    };
   for (std::size_t i = 0; i < scan_->ranges.size(); ++i) {
-    const double angle = scan_->angle_min + static_cast<double>(i) * scan_->angle_increment;
     const double range = scan_->ranges[i];
     if (!std::isfinite(range) || range < scan_->range_min || range >= scan_->range_max) continue;
-    if (angle > 0.25 && angle < 1.40) left_clearance = std::min(left_clearance, range);
-    if (angle < -0.25 && angle > -1.40) right_clearance = std::min(right_clearance, range);
+    const double angle = scan_->angle_min + static_cast<double>(i) * scan_->angle_increment;
+    const double x = range * std::cos(angle);
+    const double y = range * std::sin(angle);
+    const double after = gap(cos_turn * (x - ahead) + sin_turn * (y - across),
+      -sin_turn * (x - ahead) + cos_turn * (y - across));
+    if (after < collision_margin_ && after < gap(x, y) - 1e-3) return false;
   }
-  if (left_clearance > right_clearance) {
-    command.angular.z = 0.80;
-  } else {
-    command.angular.z = -0.80;
-  }
-  return command;
+  return true;
 }
 
-bool ControlNode::publishRecovery()
+// Picks the slow move that gains the most room without first losing any or touching anything.
+bool ControlNode::recoveryCommand(geometry_msgs::msg::Twist& command) const
 {
-  if (!scan_) return false;
-  const auto recovery = recoveryCommand();
-  if (!trajectoryClear(recovery, true)) return false;
-  previous_command_ = recovery;
+  if (!odom_ || !scan_) return false;
+  static constexpr double kMoves[][2] = {{-0.25, 0.0}, {-0.25, 0.8}, {-0.25, -0.8}, {0.0, 0.8},
+    {0.0, -0.8}, {0.25, 0.0}, {0.25, 0.8}, {0.25, -0.8}};
+  const auto& pose = odom_->pose.pose;
+  const Pose2d start{pose.position.x, pose.position.y, poseYaw(pose)};
+  const double current = obstacleDistance(start.x, start.y);
+  const int samples = std::max(1, static_cast<int>(std::ceil(collision_horizon_ / collision_step_)));
+  double best = current + 0.01;
+  bool found = false;
+  for (const auto& move : kMoves) {
+    double room = current;
+    for (int sample = 1; sample <= samples && room >= current - 0.01; ++sample) {
+      const double t = collision_horizon_ * static_cast<double>(sample) / samples;
+      const auto predicted = integrate(start, move[0], move[1], t, lidar_offset_);
+      room = bodyClear(start, predicted) ? obstacleDistance(predicted.x, predicted.y) : 0.0;
+    }
+    if (room <= best) continue;
+    best = room;
+    command.linear.x = move[0];
+    command.angular.z = move[1];
+    found = true;
+  }
+  return found;
+}
+
+void ControlNode::recover()
+{
+  geometry_msgs::msg::Twist command;
+  if (!recoveryCommand(command)) { publishStop(); return; }
+  if (recovery_cycles_ >= kRecoveryCycles) {
+    blocked_cycles_ = 0;
+    recovery_cycles_ = 0;
+    turn_reversed_ = false;
+    publishStop();
+    return;
+  }
+  ++recovery_cycles_;
+  previous_command_ = command;
   previous_command_time_ = std::chrono::steady_clock::now();
-  cmd_pub_->publish(recovery);
-  return true;
+  cmd_pub_->publish(command);
 }
 
 void ControlNode::controlLoop()
 {
-  if (!odom_ || !scan_ || !map_) { publishStop(); return; }
   const rclcpp::Time now = get_clock()->now();
-  if (!inputsFresh(now)) { publishStop(); return; }
+  // No path means the planner has nowhere for the robot to go, so it stays where it is. A robot
+  // inside the clearance still gets a path, the one that leads it out.
+  if (!odom_ || !scan_ || !map_ || !inputsFresh(now) || !control_.validPath()) {
+    resetProgress();
+    publishStop();
+    return;
+  }
   if (map_->header.frame_id.empty() ||
       (!path_frame_id_.empty() && path_frame_id_ != map_->header.frame_id) ||
       (!odom_->header.frame_id.empty() && odom_->header.frame_id != map_->header.frame_id)) {
     publishStop();
-    return;
-  }
-  if (!control_.validPath()) {
-    if (!footprintClear(odom_->pose.pose.position.x, odom_->pose.pose.position.y, true)) {
-      if (!publishRecovery()) publishStop();
-    } else {
-      publishStop();
-    }
     return;
   }
   bool emergency = false;
@@ -369,7 +435,8 @@ void ControlNode::controlLoop()
   }
   if (emergency) {
     ++blocked_cycles_;
-    if (blocked_cycles_ < 3 || !publishRecovery()) publishStop();
+    if (blocked_cycles_ < 3) publishStop();
+    else recover();
     return;
   }
   auto command = control_.command(odom_->pose.pose);
@@ -377,6 +444,16 @@ void ControlNode::controlLoop()
     publishStop();
     return;
   }
+  // With the target behind, turning left or right is much the same distance, and picking the
+  // shorter every cycle can leave the robot rocking. Commit to one way until it is blocked.
+  const bool turning = command.linear.x == 0.0 && command.angular.z != 0.0;
+  if (!turning) {
+    turn_direction_ = 0;
+    turn_reversed_ = false;
+  } else if (turn_direction_ == 0) {
+    turn_direction_ = command.angular.z > 0.0 ? 1 : -1;
+  }
+  if (turning) command.angular.z = turn_direction_ * std::abs(command.angular.z);
   const auto steady_now = std::chrono::steady_clock::now();
   double dt = 0.05;
   if (previous_command_time_.time_since_epoch().count() != 0) {
@@ -398,22 +475,20 @@ void ControlNode::controlLoop()
       publishStop();
       return;
     }
-    command = recoveryCommand();
-    if (!trajectoryClear(command, true)) {
-      publishStop();
-      return;
-    }
-    ++recovery_cycles_;
-    if (recovery_cycles_ > 20) {
+    if (turning && !turn_reversed_) {
+      turn_direction_ = -turn_direction_;
+      turn_reversed_ = true;
       blocked_cycles_ = 0;
-      recovery_cycles_ = 0;
       publishStop();
       return;
     }
-  } else {
-    blocked_cycles_ = 0;
-    recovery_cycles_ = 0;
+    recover();
+    return;
   }
+  // After backing off there is room to try the other way round again.
+  if (recovery_cycles_ > 0) turn_reversed_ = false;
+  blocked_cycles_ = 0;
+  recovery_cycles_ = 0;
   previous_command_ = command;
   previous_command_time_ = steady_now;
   cmd_pub_->publish(command);

@@ -16,4 +16,8 @@ control_node:
     collision_step: 0.025
     linear_acceleration_limit: 2.50
     angular_acceleration_limit: 4.00
+    lidar_offset: 1.30
+    body_front: 0.20
+    body_rear: 1.80
+    body_half_width: 0.70
     

@@ -12,12 +12,13 @@ ControlCore::ControlCore(const rclcpp::Logger& logger)
   : logger_(logger) {}
 
 void ControlCore::configure(double lookahead_distance, double goal_tolerance,
-  double max_linear_speed, double max_angular_speed)
+  double max_linear_speed, double max_angular_speed, double lidar_offset)
 {
   lookahead_distance_ = lookahead_distance;
   goal_tolerance_ = goal_tolerance;
   max_linear_speed_ = max_linear_speed;
   max_angular_speed_ = max_angular_speed;
+  lidar_offset_ = lidar_offset;
 }
 
 void ControlCore::setPath(const nav_msgs::msg::Path& path)
@@ -60,10 +61,21 @@ bool ControlCore::goalReached(const geometry_msgs::msg::Pose& pose) const
 bool ControlCore::findLookahead(const geometry_msgs::msg::Pose& pose, double& x, double& y) const
 {
   if (path_.poses.empty()) return false;
+  // The robot has moved since the path was planned, so start from the waypoint it is beside.
+  // Measuring from the path's beginning would put the target behind it.
+  const auto distance = [&pose](const geometry_msgs::msg::PoseStamped& waypoint) {
+      return std::hypot(waypoint.pose.position.x - pose.position.x,
+        waypoint.pose.position.y - pose.position.y);
+    };
+  auto nearest = path_.poses.begin();
+  for (auto it = nearest; it != path_.poses.end(); ++it) {
+    if (distance(*it) < distance(*nearest)) nearest = it;
+  }
   double accumulated = 0.0;
   double previous_x = pose.position.x;
   double previous_y = pose.position.y;
-  for (const auto& waypoint : path_.poses) {
+  for (auto it = nearest; it != path_.poses.end(); ++it) {
+    const auto& waypoint = *it;
     const double wx = waypoint.pose.position.x;
     const double wy = waypoint.pose.position.y;
     const double segment = std::hypot(wx - previous_x, wy - previous_y);
@@ -101,8 +113,12 @@ geometry_msgs::msg::Twist ControlCore::command(const geometry_msgs::msg::Pose& p
     cmd.angular.z = std::clamp(heading_error, -max_angular_speed_, max_angular_speed_);
     return cmd;
   }
+  // The pose is the lidar's, ahead of the wheel axle, so turning also swings it sideways at
+  // lidar_offset * angular speed. Turn just enough for that swing plus the forward speed to
+  // point it at the target. Without an offset this is ordinary Pure Pursuit.
   const double local_y = -std::sin(heading) * dx + std::cos(heading) * dy;
-  const double curvature = 2.0 * local_y / distance_sq;
+  const double curvature = lidar_offset_ > 1e-3 ? std::tan(heading_error) / lidar_offset_ :
+    2.0 * local_y / distance_sq;
   double speed = max_linear_speed_;
   if (std::abs(curvature) > 1e-6) speed = std::min(speed, max_angular_speed_ / std::abs(curvature));
   const double goal_distance = std::hypot(path_.poses.back().pose.position.x - pose.position.x,

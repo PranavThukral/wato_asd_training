@@ -1,6 +1,6 @@
 planner_node:
   ros__parameters:
-    inflation_radius: 1.20
+    inflation_radius: 1.30
     unknown_penalty: 1.5
     goal_tolerance: 0.20
     map_timeout: 0.75

@@ -1,0 +1,31 @@
+name: Navigation
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ziglang==0.17.1
+      - run: make -j4 test CXX="python3 -m ziglang c++"
+      - run: make -j4 bench CXX="python3 -m ziglang c++"
+      - run: make -j4 crowd CXX="python3 -m ziglang c++"
+      - run: make -j4 wasm ZIG="python3 -m ziglang"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: navigation-wasm
+          path: web/build/navigation.wasm
